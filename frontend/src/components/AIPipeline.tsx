@@ -372,7 +372,11 @@ export default function AIPipeline({ inputText, isCompleted, compressionResult, 
             <span>•</span>
             <span>{compressionResult ? ((compressionResult.raw_tokens as number) - (compressionResult.compressed_tokens as number)) : '4,112'} Tokens Saved</span>
             <span>•</span>
-            <span>98.8% Similarity</span>
+            <span>
+              {compressionResult?.accuracy_retained != null
+                ? `${compressionResult.accuracy_retained.toFixed(1)}% Similarity`
+                : 'Validation skipped'}
+            </span>
           </div>
         </div>
 

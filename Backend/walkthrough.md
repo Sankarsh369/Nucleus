@@ -1,44 +1,45 @@
-# Walkthrough - Advanced Backend Features (Nucleus Engine)
+# Walkthrough - Backend Features & Architecture Notes (Nucleus Engine)
 
-I have completed the implementation of all requested enhancements and fixes. All changes have been verified and pushed to the `backend-team` branch on GitHub!
+Overview of the current backend implementation on `main` (updated to match actual code).
 
 ---
 
-## 🛠️ Key Improvements & New Features
+## 🛠️ Key Implementation Details
 
-### 1. Robust SQLite Persistence & Eviction
-- Replaced all raw in-memory caches, metrics lists, conversation sessions, and traces with a thread-safe **SQLite database** (`cache/nucleus.db`).
-- Built clean size-capped eviction queries directly into `app/database.py` that automatically pop the oldest rows when any table exceeds 100 entries.
+### 1. Appwrite TablesDB Persistence & Size-Capped Eviction
+- Persists `compression_cache`, `metrics_history`, `conversation_sessions`, and `run_traces` via **Appwrite TablesDB** (`appwrite>=23.0.0`) in `app/database.py`, alongside a row-security-protected `user_chat_history` table used directly by the Next.js frontend.
+- Provision schema with `python scripts/setup_appwrite.py`.
+- Size-capped eviction compares Appwrite's `result.total` against `max_size` (default `100`) and deletes the oldest rows when exceeded.
 
-### 2. O(N) Linear-Time Conversation History Compression
-- Refactored `/compress/conversation` to store and reuse `compressed_older_context` inside the database session record.
-- When new turns slide out of the verbatim window, the backend runs compression *only* on the previously compressed older context combined with the newly aged-out turns. This converts conversation scaling complexity from quadratic $O(n^2)$ down to linear $O(n)$!
+### 2. Incremental Conversation History Compression
+- `/compress/conversation` stores and reuses `compressed_older_context` inside the session record.
+- When new turns slide out of the 3-turn verbatim window, the backend runs compression only on `compressed_older_context` combined with the newly aged-out turns, keeping the working context bounded by `older_budget`.
 
 ### 3. Concurrency Safety Locks
-- Protected any mutable state write operations and SQLite queries using `asyncio.Lock()` mutex locks (`db_lock`, `limiter_lock`) to guarantee race condition protection.
+- `asyncio.Lock()` (`db_lock`, `limiter_lock`) in `app/main.py` protects Appwrite writes and the in-memory rate limiter.
+- `threading.Lock()` (`_cache_lock`) in `app/compressor.py` protects the disk-backed embedding cache with atomic `os.replace` writes.
 
 ### 4. API Authentication Security (`X-API-Key`)
-- Configured a new environment variable `NUCLEUS_API_KEY`. If configured, all incoming endpoints validate the request against the `X-API-Key` header, raising `401 Unauthorized` on mismatch.
+- When `NUCLEUS_API_KEY` is configured, incoming endpoints validate requests against the `X-API-Key` header, raising `401 Unauthorized` on mismatch.
 
 ### 5. Correlation Request ID Logging
-- Implemented structured request logging using unique Request IDs (generated or passed as `X-Request-ID` headers). Logging output maps `[Request ID: xxxxxxxx]` across checks, compression, and validation traces.
+- Structured request logging attaches a Request ID (from `X-Request-ID` or generated UUID prefix) across compression and validation traces.
 
-### 6. GitHub Actions CI/CD Pipeline
-- Added `.github/workflows/ci.yml` triggering Python unit tests on every pull request and branch push.
+### 6. Embedding Fallback & Honest Metrics
+- Local/Docker deployments load `all-MiniLM-L6-v2` (reported as `stage2_provider: "all-MiniLM-L6-v2"`). On memory-constrained hosts like Render's 512 MB free tier, `NUCLEUS_FORCE_MOCK_EMBEDDINGS=true` switches Stage 2 deduplication to the weighted Bag-of-Words fallback (`stage2_provider: "stage1-only"`).
+- When `qa_pairs` is omitted on `/compress`, validation metrics (`accuracy_retained`, `latency_speedup_ratio`) return `null` instead of fabricated estimates.
+
+### 7. Test Execution
+- Unit, API, boundary, concurrency, and validator tests live under `Backend/tests/` and are executed locally with `python -m pytest` (no GitHub Actions workflow is currently configured on this repo).
 
 ---
 
-## 📊 Automated Verification Output
+## 📊 Verification Output Notes
 
-Running the Pytest test suite inside the `Backend` directory compiles and passes all **27 tests** successfully:
-```
-================== 27 passed, 1 warning in 104.49s ==================
-```
-
-The multimodal validation pipeline outputs a successful status indicating **100% accuracy retention**:
+Previous live Groq (`llama-3.3-70b-versatile`) verification on the 127-line synthetic `sample_data/long_codebase.txt` fixture (3 QA pairs):
 ```yaml
-2026-08-02 11:58:23,930 [INFO] nucleus.verify_pipeline: Accuracy Retained:   100.0%
-2026-08-02 11:58:23,930 [INFO] nucleus.verify_pipeline: Validation Provider: groq
-2026-08-02 11:58:23,930 [INFO] nucleus.verify_pipeline: Latency Speedup:     1.03x
-2026-08-02 11:58:23,930 [INFO] nucleus.verify_pipeline: OVERALL PIPELINE STATUS: VERIFIED SUCCESSFUL
+Accuracy Retained:   100.0%
+Validation Provider: groq
+Latency Speedup:     1.03x
 ```
+*(In contrast, the `1.85x` figure in earlier mock runs comes from simulated `time.sleep` delay inside `_generate_mock_answer()` when API keys are unset.)*

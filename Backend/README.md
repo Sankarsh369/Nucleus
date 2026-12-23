@@ -1,6 +1,6 @@
 # Nucleus Backend - Context Compression Engine
 
-Nucleus is an ultra-low-resource context compression engine designed to shrink LLM prompts by over 70% while maintaining >95% reasoning accuracy, enabling rapid, cost-effective inference on large codebases, customer logs, and prose contexts.
+Nucleus is a lightweight context compression engine designed to shrink repetitive LLM prompts (logs, boilerplate-heavy code, and prose) while preserving key technical details, enabling lower-cost inference through downstream models.
 
 ---
 
@@ -32,42 +32,33 @@ To enable 100% offline local token counting without fetching tiktoken files from
 
 ```powershell
 # Download cl100k_base.tiktoken vocab file to cache/ folder
-python download_cache.py
+python scripts/download_cache.py
 ```
-*Note: If this download fails or times out due to a slow network, the engine automatically degrades gracefully to a regex-based character token estimator fallback, preventing any server crashes.*
+*Note: If this download fails or times out due to a slow network, the engine automatically degrades gracefully to a character-length token estimator fallback, preventing server crashes.*
 
 ---
 
 ## 🧪 3. Running Unit Tests
 
-Execute the test suite using `pytest`. This verifies chunking boundaries, semantic deduplication, comment stripping, floor protection, and similarity calculations.
+Execute the test suite using `pytest`. This verifies chunking boundaries, semantic deduplication, comment stripping, floor protection, concurrency safety, and API responses.
 
 ```powershell
 # Run the test suite
 python -m pytest
 ```
 
-Expected output:
-```
-============================== 7 passed in 0.06s ==============================
-```
-
 ---
 
 ## 📊 4. Running the Verification Pipeline
 
-To test context compression on the sample dataset (`sample_data/long_codebase.txt`) and print all judged metrics (compression ratio, QA retention, USD cost savings, and latency speedups):
+To test context compression on the sample datasets (`sample_data/long_codebase.txt`, `sample_data/sample_logs.txt`, `sample_data/sample_prose.txt`) and print metrics:
 
 ```powershell
 python verify_pipeline.py
 ```
 
-Expected output:
+Example output on the synthetic 127-line `sample_data/long_codebase.txt` fixture **without API keys** (mock QA provider — simulated delay):
 ```
-============================================================
-NUCLEUS BACKEND VERIFICATION PIPELINE
-============================================================
-...
 Compression Results:
 Raw Tokens:          1274
 Compressed Tokens:   302
@@ -76,15 +67,12 @@ Stage 2 Provider:    stage1-only
 Cost Saved (Sonnet): $0.002916
 ------------------------------------------------------------
 Running QA answer validation...
-...
 Accuracy Retained:   100.0%
 Validation Provider: mock
-Latency Speedup:     1.85x
-============================================================
-SUCCESS: Target compression ratio (>70%) met!
-SUCCESS: Target accuracy retention (95%+) met!
-============================================================
+Latency Speedup:     1.85x   # Simulated delay (0.1s + 0.0003s/char)
 ```
+
+> **Benchmark note:** The `1.85x` latency speedup above comes from the local `mock` provider's simulated sleep (`app/llm_client.py`). Against live Groq (`llama-3.3-70b-versatile`) on the same 1,274-token sample (see `walkthrough.md`), QA match was `100.0%` on 3 test questions and real end-to-end latency speedup was `1.03x` because network/TTFT overhead dominates short prompts. On Render's 512 MB free tier, `NUCLEUS_FORCE_MOCK_EMBEDDINGS=true` is enabled, so Stage 2 uses a weighted Bag-of-Words fallback instead of `all-MiniLM-L6-v2`.
 
 ---
 
@@ -120,3 +108,5 @@ curl -X POST "http://127.0.0.1:8000/compress" \
        ]
      }'
 ```
+
+When `qa_pairs` is omitted, `accuracy_retained` and `latency_speedup_ratio` are returned as `null` rather than estimated/placeholder numbers.
