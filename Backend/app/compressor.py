@@ -1,6 +1,8 @@
 import os
 import re
+import json
 import math
+import threading
 from collections import Counter
 from typing import Optional, List, Dict
 from app.config import EMBEDDING_MODEL_NAME, SIMILARITY_THRESHOLD, KEEP_RATIO
@@ -18,6 +20,7 @@ class MockModel:
         return fake_embs
 
 _model = None
+_cache_lock = threading.Lock()
 
 def get_model():
     """
@@ -137,9 +140,7 @@ def bag_of_words_similarity(t1: str, t2: str) -> float:
         
     return float(intersection_sum / min_sum)
 
-# Disk-Persisted Embedding Cache setup
-import os
-import json
+# Disk-Persisted Embedding Cache setup (guarded by _cache_lock for thread safety)
 EMBEDDING_CACHE_FILE = os.path.join("cache", "embeddings_cache.json")
 DISK_EMBEDDING_CACHE = {}
 
@@ -153,7 +154,7 @@ if os.path.exists(EMBEDDING_CACHE_FILE):
 def dedup_chunks(chunks: list[dict], threshold: float = SIMILARITY_THRESHOLD) -> list[dict]:
     """
     Remove semantic redundancy across chunks using cosine similarity of embeddings.
-    Integrates persistent disk cache to skip sentence-transformers execution on restarts.
+    Integrates thread-safe persistent disk cache to skip sentence-transformers execution on restarts.
     """
     if not chunks or len(chunks) <= 1:
         return chunks
@@ -173,41 +174,45 @@ def dedup_chunks(chunks: list[dict], threshold: float = SIMILARITY_THRESHOLD) ->
                 keep_idx.append(i)
         return [chunks[i] for i in keep_idx]
         
-    # Standard neural model logic with Disk Embedding Caching and explicit 800-char truncation
+    # Standard neural model logic with thread-safe Disk Embedding Caching and 800-char truncation
     import hashlib
     texts = [c["text"] for c in chunks]
     embeddings = []
     uncached_texts = []
     uncached_indices = []
     
-    for idx, text in enumerate(texts):
-        # Truncate to 800 characters (approx 200 tokens) to ensure it stays below the model's 256-token context limit
-        truncated_text = text if len(text) <= 800 else text[:800]
-        text_hash = hashlib.sha256(truncated_text.encode("utf-8")).hexdigest()
-        if text_hash in DISK_EMBEDDING_CACHE:
-            embeddings.append(DISK_EMBEDDING_CACHE[text_hash])
-        else:
-            embeddings.append(None)
-            uncached_texts.append(truncated_text)
-            uncached_indices.append(idx)
-            
+    with _cache_lock:
+        for idx, text in enumerate(texts):
+            # Truncate to 800 characters (approx 200 tokens) to stay below the model's 256-token context limit
+            truncated_text = text if len(text) <= 800 else text[:800]
+            text_hash = hashlib.sha256(truncated_text.encode("utf-8")).hexdigest()
+            if text_hash in DISK_EMBEDDING_CACHE:
+                embeddings.append(DISK_EMBEDDING_CACHE[text_hash])
+            else:
+                embeddings.append(None)
+                uncached_texts.append(truncated_text)
+                uncached_indices.append(idx)
+                
     if uncached_texts:
         raw_embs = model.encode(uncached_texts)
-        for raw_idx, emb in enumerate(raw_embs):
-            orig_idx = uncached_indices[raw_idx]
-            emb_list = emb.tolist() if hasattr(emb, "tolist") else list(emb)
-            embeddings[orig_idx] = emb_list
-            
-            text_hash = hashlib.sha256(uncached_texts[raw_idx].encode("utf-8")).hexdigest()
-            DISK_EMBEDDING_CACHE[text_hash] = emb_list
-            
-        # Write back to disk cache file
-        try:
-            os.makedirs(os.path.dirname(EMBEDDING_CACHE_FILE), exist_ok=True)
-            with open(EMBEDDING_CACHE_FILE, "w") as f:
-                json.dump(DISK_EMBEDDING_CACHE, f)
-        except Exception as e:
-            print(f"[Nucleus Backend] Warning: Failed to write disk embedding cache: {e}")
+        with _cache_lock:
+            for raw_idx, emb in enumerate(raw_embs):
+                orig_idx = uncached_indices[raw_idx]
+                emb_list = emb.tolist() if hasattr(emb, "tolist") else list(emb)
+                embeddings[orig_idx] = emb_list
+                
+                text_hash = hashlib.sha256(uncached_texts[raw_idx].encode("utf-8")).hexdigest()
+                DISK_EMBEDDING_CACHE[text_hash] = emb_list
+                
+            # Atomically write back to disk cache file so concurrent requests cannot corrupt JSON
+            try:
+                os.makedirs(os.path.dirname(EMBEDDING_CACHE_FILE), exist_ok=True)
+                tmp_path = f"{EMBEDDING_CACHE_FILE}.tmp"
+                with open(tmp_path, "w") as f:
+                    json.dump(DISK_EMBEDDING_CACHE, f)
+                os.replace(tmp_path, EMBEDDING_CACHE_FILE)
+            except Exception as e:
+                print(f"[Nucleus Backend] Warning: Failed to write disk embedding cache: {e}")
             
     keep_idx = []
     kept_embeddings = []
@@ -319,21 +324,24 @@ def redact_pii_content(text: str) -> tuple[str, list[str]]:
     
     return text, removed_items
 
-def deduplicate_json_logs(text: str) -> tuple[str, list[str]]:
-    """Perform schema-aware field deduplication for structured JSON logs."""
-    import json
+def deduplicate_json_logs(text: str) -> tuple[str, list[str], list[int]]:
+    """Perform schema-aware field deduplication for structured JSON logs.
+    Returns (deduped_text, removed_items, surviving_original_line_indices).
+    """
     lines = text.splitlines()
     processed_lines = []
+    surviving_indices = []
     seen_sigs = set()
     removed_items = []
     
     duplicate_count = 0
     stripped_keys = set()
     
-    for line in lines:
+    for orig_idx, line in enumerate(lines):
         stripped = line.strip()
         if not stripped:
             processed_lines.append(line)
+            surviving_indices.append(orig_idx)
             continue
         try:
             if stripped.startswith("{") and stripped.endswith("}"):
@@ -351,19 +359,23 @@ def deduplicate_json_logs(text: str) -> tuple[str, list[str]]:
                         continue
                     seen_sigs.add(sig)
                     processed_lines.append(json.dumps(cleaned_data))
+                    surviving_indices.append(orig_idx)
                 else:
                     processed_lines.append(line)
+                    surviving_indices.append(orig_idx)
             else:
                 processed_lines.append(line)
+                surviving_indices.append(orig_idx)
         except Exception:
             processed_lines.append(line)
+            surviving_indices.append(orig_idx)
             
     if duplicate_count > 0:
         removed_items.append(f"duplicate_logs: {duplicate_count} lines")
     if stripped_keys:
         removed_items.append(f"stripped_keys: {', '.join(sorted(list(stripped_keys)))}")
         
-    return "\n".join(processed_lines), removed_items
+    return "\n".join(processed_lines), removed_items, surviving_indices
 
 def protect_conversation_turns(text: str, num_recent_turns: int = 3) -> set:
     """Identify conversation turns and return global line indices of the recent turns to keep verbatim."""
@@ -525,7 +537,7 @@ def strip_filler(chunk_text: str, keep_ratio: float = KEEP_RATIO, floor_threshol
 def compress(
     raw_text: str,
     similarity_threshold: float = SIMILARITY_THRESHOLD,
-    keep_ratio: float = KEEP_RATIO,
+    keep_ratio: Optional[float] = None,
     aggressiveness: Optional[float] = None,
     target_token_budget: Optional[int] = None,
     is_conversation: bool = False,
@@ -547,6 +559,8 @@ def compress(
             "compression_trace": []
         }
         
+    original_lines = raw_text.splitlines()
+    surviving_log_indices = list(range(len(original_lines)))
     compression_trace = []
     running_text = raw_text
     tokens_before = count_tokens(running_text)
@@ -570,7 +584,7 @@ def compress(
     from app.ingestion import detect_type
     is_log = detect_type(running_text) == "log"
     if is_log:
-        running_text, log_removed = deduplicate_json_logs(running_text)
+        running_text, log_removed, surviving_log_indices = deduplicate_json_logs(running_text)
         tokens_after = count_tokens(running_text)
         compression_trace.append({
             "stage": "json_log_dedup",
@@ -581,11 +595,16 @@ def compress(
         })
         tokens_before = tokens_after
         
-    # Resolve aggressiveness override
+    # Track whether caller supplied an explicit ratio/aggressiveness knob
+    explicit_ratio = (keep_ratio is not None) or (aggressiveness is not None)
     if aggressiveness is not None:
-        keep_ratio = 1.0 - aggressiveness
+        resolved_keep_ratio = 1.0 - aggressiveness
+    elif keep_ratio is not None:
+        resolved_keep_ratio = keep_ratio
+    else:
+        resolved_keep_ratio = KEEP_RATIO
         
-    # Identify conversation protection turns
+    # Identify conversation protection turns (indices in running_text space)
     protected_global_indices = protect_conversation_turns(running_text) if is_conversation else set()
     
     raw_tokens = count_tokens(raw_text)
@@ -611,6 +630,7 @@ def compress(
     tokens_before = tokens_after_dedup
     
     # Stage C: Adaptive Budget Stripping
+    sweep_floor_threshold = 0.6
     if target_token_budget is not None and raw_tokens > 0:
         best_ratio_result = None
         current_keep_ratio = max(0.05, min(0.95, target_token_budget / raw_tokens))
@@ -643,14 +663,16 @@ def compress(
                 floor_threshold += 0.15
                 
         if best_ratio_result:
-            keep_ratio, floor_threshold, _, _ = best_ratio_result
+            resolved_keep_ratio, sweep_floor_threshold, _, _ = best_ratio_result
         else:
-            keep_ratio = 0.05
-            floor_threshold = 1.8
+            resolved_keep_ratio = 0.05
+            sweep_floor_threshold = 1.8
             
-    floor_threshold_val = 0.6
-    current_keep_ratio = keep_ratio
-    max_attempts = 10
+    # Carry the swept floor threshold into the final pass instead of resetting it to 0.6.
+    # Honor explicit keep_ratio / aggressiveness in a single pass rather than chasing >=70%.
+    floor_threshold_val = sweep_floor_threshold
+    current_keep_ratio = resolved_keep_ratio
+    max_attempts = 10 if (target_token_budget is not None or not explicit_ratio) else 1
     best_result = None
     
     for attempt in range(max_attempts):
@@ -701,7 +723,7 @@ def compress(
             if compressed_tokens <= target_token_budget:
                 break
         else:
-            if ratio >= 70.0:
+            if explicit_ratio or ratio >= 70.0:
                 break
                 
         floor_threshold_val += 0.15
@@ -710,25 +732,30 @@ def compress(
     if best_result is None:
         best_result = current_result
         
-    # Reconstruct Structured Diff mapping
-    original_lines = raw_text.splitlines()
+    # Reconstruct Structured Diff mapping in original raw_text line coordinates
     structured_diff = []
     global_decisions = {}
+    surviving_set = set(surviving_log_indices)
+    for orig_idx in range(len(original_lines)):
+        if orig_idx not in surviving_set:
+            global_decisions[orig_idx] = (False, "duplicate-log")
     
     for c in chunks:
         c_idx = c["index"]
         line_indices = c["line_indices"]
         
         if c_idx not in deduped_indices:
-            for idx in line_indices:
-                global_decisions[idx] = (False, "duplicate")
+            for post_idx in line_indices:
+                orig_idx = surviving_log_indices[post_idx] if post_idx < len(surviving_log_indices) else post_idx
+                global_decisions[orig_idx] = (False, "duplicate")
         else:
             decisions = best_result["chunk_decisions"].get(c_idx, {})
-            for local_idx, global_idx in enumerate(line_indices):
+            for local_idx, post_idx in enumerate(line_indices):
+                orig_idx = surviving_log_indices[post_idx] if post_idx < len(surviving_log_indices) else post_idx
                 if local_idx in decisions:
-                    global_decisions[global_idx] = decisions[local_idx]
+                    global_decisions[orig_idx] = decisions[local_idx]
                 else:
-                    global_decisions[global_idx] = (True, "kept-content")
+                    global_decisions[orig_idx] = (True, "kept-content")
                     
     for idx, line in enumerate(original_lines):
         kept, reason = global_decisions.get(idx, (True, "kept-content"))
@@ -740,7 +767,10 @@ def compress(
             "reason": reason
         })
         
-    duplicate_lines_count = sum(1 for item in structured_diff if not item["kept"] and item["reason"] == "duplicate")
+    duplicate_lines_count = sum(
+        1 for item in structured_diff
+        if not item["kept"] and item["reason"] in ("duplicate", "duplicate-log")
+    )
     low_value_lines_count = sum(1 for item in structured_diff if not item["kept"] and item["reason"] == "low-value")
     
     summary = f"Removed {duplicate_lines_count} duplicate lines and {low_value_lines_count} low-value lines, reducing context size by {best_result['compression_ratio']}%."
