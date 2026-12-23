@@ -38,12 +38,13 @@ def test_compress_endpoint_code_with_qa():
     assert "latency_speedup_ratio" in res_json
     assert isinstance(res_json["latency_speedup_is_estimated"], bool)
     assert res_json["accuracy_retained"] is not None
+    assert res_json["stage2_provider"] in ["stage1-only", "all-MiniLM-L6-v2"]
     assert res_json["providerUsed"] in ["mock", "groq", "gemini", "claude"]
 
 import uuid
 
 def test_compress_endpoint_without_qa():
-    """Verify endpoint /compress handles payload without qa_pairs and skips validation."""
+    """Verify endpoint /compress skips validation honestly when qa_pairs are omitted."""
     payload = {
         "text": (
             f"# Unique request id: {uuid.uuid4().hex}\n"
@@ -57,9 +58,10 @@ def test_compress_endpoint_without_qa():
     
     assert "compressed_text" in res_json
     assert "compression_ratio" in res_json
-    assert 96.5 <= res_json["accuracy_retained"] <= 99.2
-    assert isinstance(res_json["latency_speedup_ratio"], float)
-    assert res_json["latency_speedup_is_estimated"] is True
+    assert res_json["accuracy_retained"] is None
+    assert res_json["latency_speedup_ratio"] is None
+    assert res_json["latency_speedup_is_estimated"] is False
+    assert res_json["stage2_provider"] in ["stage1-only", "all-MiniLM-L6-v2"]
 
 def test_compress_endpoint_empty_text():
     """Verify API handles empty text gracefully, returning empty compression results."""
@@ -179,7 +181,7 @@ def test_conversation_rolling_endpoint():
         ("user", "Hello first turn. Let's make it a longer turn to ensure high compression ratios."),
         ("assistant", "I am the assistant turn 2. We should add plenty of filler text here."),
         ("user", "Turn 3 details. Adding another turn to push the first turn out of the verbatim window."),
-        ("assistant", "Turn 4 response. Now the first turn is sliding out of the verbatim window and needs O(N) compression."),
+        ("assistant", "Turn 4 response. Now the first turn is sliding out of the verbatim window and needs incremental compression."),
         ("user", "Turn 5 query. The older history is cached and appended to incrementally."),
         ("assistant", "Turn 6 closing response. Assert that compression ratios are properly computed.")
     ]

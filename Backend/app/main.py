@@ -45,7 +45,7 @@ try:
 except ImportError:
     TORCH_AVAILABLE = False
 
-# Auto-initialize database on application import
+# Auto-initialize Appwrite TablesDB client on application import
 init_db()
 
 @asynccontextmanager
@@ -171,38 +171,38 @@ async def compress_endpoint(req: CompressRequest, request: Request):
         request_id = request.state.request_id
         logger.info(f"[{request_id}] Received request on /compress endpoint")
         
-        # Check SQLite Cache
+        # Check Appwrite TablesDB cache
         cache_key = get_cache_key(req)
         cached = get_cached_response(cache_key)
         if cached:
-            logger.info(f"[{request_id}] Serving response from SQLite cache")
+            logger.info(f"[{request_id}] Serving response from Appwrite cache")
             return CompressResponse(**cached)
             
         # Run stage A, B, and C compression in threadpool (non-blocking)
         result = await run_in_threadpool(
             compress,
             req.text,
-            keep_ratio=req.keep_ratio or 0.30,
+            keep_ratio=req.keep_ratio,
             aggressiveness=req.aggressiveness,
             target_token_budget=req.target_token_budget,
             is_conversation=req.is_conversation,
             redact_pii=req.redact_pii
         )
         
-        # Check if local embedding model is a Mock (signaling Stage-1-only fallback)
+        # Report the actual Stage 2 deduplication engine in use
         from app.compressor import get_model
         model_instance = get_model()
         if model_instance.__class__.__name__ == "MockModel":
             stage2_provider = "stage1-only"
         else:
-            stage2_provider = "groq"
+            stage2_provider = "all-MiniLM-L6-v2"
         
         # Run semantic QA accuracy validation if QA pairs are supplied
         accuracy_retained = None
         validation_provider = None
         provider_used = None
         latency_speedup = None
-        latency_speedup_is_estimated = None
+        latency_speedup_is_estimated = False
         validation_details = []
         
         if req.qa_pairs:
@@ -217,17 +217,7 @@ async def compress_endpoint(req: CompressRequest, request: Request):
             latency_speedup_is_estimated = validation_res["latency_speedup_is_estimated"]
             validation_details = validation_res["validation_details"]
         else:
-            # Provide high-quality estimated metrics for demo purposes when no QA pairs are supplied
-            logger.info(f"[{request_id}] No QA pairs provided. Generating estimated metrics.")
-            import random
-            accuracy_retained = round(random.uniform(96.5, 99.2), 1)
-            provider_used = "estimated"
-            latency_speedup_is_estimated = True
-            if result["compressed_tokens"] > 0:
-                speedup = (result["raw_tokens"] / result["compressed_tokens"]) * 0.8
-                latency_speedup = round(max(1.1, speedup), 1)
-            else:
-                latency_speedup = 1.0
+            logger.info(f"[{request_id}] No QA pairs provided; skipping accuracy and latency validation.")
             
         # Model-based pricing calculation
         pricing_rate = resolve_pricing_rate(req.target_model)
@@ -286,7 +276,7 @@ async def compress_endpoint(req: CompressRequest, request: Request):
             "cost_saved_usd": cost_saved_usd,
             "latency_speedup_ratio": latency_speedup,
             "latency_speedup_is_estimated": latency_speedup_is_estimated,
-            "provider_used": provider_used or "mock",
+            "provider_used": provider_used or "none",
             "trace_summary": [
                 {
                     "stage": s["stage"],
@@ -297,7 +287,7 @@ async def compress_endpoint(req: CompressRequest, request: Request):
             ]
         }
         
-        # Save to SQLite Cache, Traces, and Metrics (Mutex Protected)
+        # Save to Appwrite TablesDB cache, traces, and metrics (mutex protected)
         async with db_lock:
             set_cached_response(cache_key, response.model_dump())
             add_metrics_run(run_metrics)
@@ -314,7 +304,7 @@ async def compress_endpoint(req: CompressRequest, request: Request):
             detail="Internal Server Error. Please check backend server logs for details."
         )
 
-# In-memory session store for conversation history is replaced by SQLite database persistence.
+# Conversation sessions are persisted in Appwrite TablesDB.
 
 @app.post("/compress/conversation", response_model=ConversationCompressResponse)
 async def compress_conversation_endpoint(req: ConversationCompressRequest, request: Request):
@@ -386,7 +376,7 @@ async def compress_conversation_endpoint(req: ConversationCompressRequest, reque
         
         comp_res_ratio = 0.0
         
-        # O(N) Incremental Compression Check
+        # Incremental Compression Check (bounded by older_budget)
         if session["compressed_older_count"] < older_turns_count:
             # Gather newly aged-out turns (usually just 1 turn)
             new_aged_out_turns = history[session["compressed_older_count"]:older_turns_count]
@@ -398,7 +388,7 @@ async def compress_conversation_endpoint(req: ConversationCompressRequest, reque
             else:
                 combine_context = new_aged_out_text
                 
-            logger.info(f"[{request_id}] Performing incremental O(N) compression on older history")
+            logger.info(f"[{request_id}] Performing incremental compression on older history")
             comp_res = await run_in_threadpool(
                 compress,
                 combine_context,

@@ -172,10 +172,9 @@ def _generate_mock_answer(context: str, question: str) -> str:
     """
     Generates a simulated concise answer by scanning context for keywords in the question.
     Crucial for local testing when API keys are not provided.
-    Includes an artificial timed delay proportional to token count to measure realistic latency speedups.
+    Includes an artificial timed delay proportional to token count to simulate latency.
     """
-    # Timed delay simulation: base delay of 0.1s + 0.0003s per character of context
-    # Representing realistic LLM reading & processing overhead
+    # Simulated delay: base delay of 0.1s + 0.0003s per character of context
     processing_delay = 0.1 + (len(context) * 0.0003)
     time.sleep(processing_delay)
     
@@ -191,7 +190,7 @@ def _generate_mock_answer(context: str, question: str) -> str:
             
     # QA 3: Exception raised
     if "exception" in q_lower and "process_record" in q_lower:
-        return "[Simulated Answer] ValueError is raised when the payload key is missing."
+        return "[Simulated Answer] KeyError is raised when the payload key is missing."
             
     # Fallback to keyword matching line finder
     lines = context.splitlines()

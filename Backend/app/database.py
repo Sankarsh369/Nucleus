@@ -58,8 +58,8 @@ def _is_not_found(e: Exception) -> bool:
 
 def _enforce_max_size(table_id: str, max_size: int):
     """Delete the oldest rows once a table exceeds max_size entries.
-    Appwrite caps list queries at 100 results per request, which matches
-    every max_size default used by this module.
+    Appwrite caps list queries at 100 rows per request, so compare against
+    result.total rather than len(rows) (len(rows) > 100 can never be True).
     """
     if not tables_db:
         return
@@ -70,8 +70,10 @@ def _enforce_max_size(table_id: str, max_size: int):
             queries=[Query.order_asc("$createdAt"), Query.limit(100)]
         )
         rows = result.rows
-        if len(rows) > max_size:
-            for row in rows[: len(rows) - max_size]:
+        total = getattr(result, "total", len(rows))
+        overflow = total - max_size
+        if overflow > 0:
+            for row in rows[: min(overflow, len(rows))]:
                 tables_db.delete_row(database_id=APPWRITE_DATABASE_ID, table_id=table_id, row_id=row.id)
     except Exception as e:
         logger.error(f"Error enforcing max size on {table_id}: {e}")

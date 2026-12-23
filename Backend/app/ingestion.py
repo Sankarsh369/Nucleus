@@ -53,14 +53,21 @@ def detect_type(text: str) -> str:
     if not lines:
         return "prose"
     
-    # Log pattern: Starts with timestamp (e.g., 2026-08-01, 10:58:24, [INFO])
+    # Log pattern: plain-text timestamp/level prefixes or structured JSONL log lines
     log_pattern = re.compile(
         r'^(\[?\d{4}[-/]\d{2}[-/]\d{2}.*?\]?|'
         r'\[?\d{2}:\d{2}:\d{2}.*?\]?|'
         r'\[?(INFO|WARN|WARNING|ERROR|DEBUG|TRACE|FATAL)\]?\b\s*[:|]?)',
         re.IGNORECASE
     )
-    log_lines = sum(1 for line in lines if log_pattern.match(line.strip()))
+    json_log_pattern = re.compile(
+        r'^\s*\{.*"(timestamp|time|date|level|logger)"\s*:.*\}\s*$',
+        re.IGNORECASE
+    )
+    log_lines = sum(
+        1 for line in lines
+        if log_pattern.match(line.strip()) or json_log_pattern.match(line.strip())
+    )
     if len(lines) >= 2 and (log_lines / len(lines)) > 0.25:
         return "log"
     
